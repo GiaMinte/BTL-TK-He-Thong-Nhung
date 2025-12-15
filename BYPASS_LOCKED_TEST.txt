@@ -1,0 +1,222 @@
+#include <ESP32Servo.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+
+// Sensor pins (only one sensor)
+const int trigPin = 25;  // GPIO25
+const int echoPin = 26;  // GPIO26
+
+// LED and Servo pins
+const int redLed = 16;    // GPIO16
+const int greenLed = 17;  // GPIO17
+const int servoPin = 18;  // GPIO18
+
+// Button pins (đổi sang GPIO khác)
+const int bypassButton = 19;  // GPIO19
+const int manualButton = 23;  // GPIO23
+
+// Debounce delay (milliseconds)
+const unsigned long DEBOUNCE_DELAY = 200;
+
+// LCD I2C (address 0x27, 16 columns, 2 rows)
+// ESP32 default: SDA=GPIO21, SCL=GPIO22
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+Servo barrierServo;
+bool barrierOpen = false;
+bool bypassMode = false;
+
+// State tracking variables
+bool lastBypassMode = false;
+bool lastBarrierOpen = false;
+bool lastSensorDetected = false;
+
+void setup() {
+  // Setup sensor
+  pinMode(trigPin, OUTPUT);
+  pinMode(echoPin, INPUT);
+  
+  // Setup LEDs
+  pinMode(redLed, OUTPUT);
+  pinMode(greenLed, OUTPUT);
+  
+  // Setup buttons with internal pulldown
+  pinMode(bypassButton, INPUT_PULLDOWN);
+  pinMode(manualButton, INPUT_PULLDOWN);
+  
+  // Setup servo
+  ESP32PWM::allocateTimer(0);
+  ESP32PWM::allocateTimer(1);
+  ESP32PWM::allocateTimer(2);
+  ESP32PWM::allocateTimer(3);
+  barrierServo.setPeriodHertz(50);
+  barrierServo.attach(servoPin, 500, 2400);
+  barrierServo.write(0);
+  
+  // Initial LED state
+  digitalWrite(redLed, HIGH);
+  digitalWrite(greenLed, LOW);
+  
+  // Setup I2C with default pins (SDA=GPIO21, SCL=GPIO22)
+  Wire.begin();
+  
+  // Initialize LCD
+  lcd.init();
+  lcd.backlight();
+  lcd.clear();
+  
+  // Display initial state on LCD
+  updateLCD();
+  
+  Serial.begin(115200);
+  Serial.println("=================================");
+  Serial.println("  Barrier Control System Started");
+  Serial.println("=================================");
+  Serial.println("Single Sensor Mode (GPIO25/26)");
+  Serial.println("LCD I2C: SDA=GPIO21, SCL=GPIO22");
+  Serial.println("Bypass Button: GPIO19");
+  Serial.println("Manual Button: GPIO23");
+  Serial.println("Initial State:");
+  Serial.println("  - Bypass Mode: OFF");
+  Serial.println("  - Barrier: CLOSED (0°)");
+  Serial.println("  - Manual Control: DISABLED");
+  Serial.println("=================================\n");
+}
+
+long getDistance(int trigPin, int echoPin) {
+  digitalWrite(trigPin, LOW);
+  delayMicroseconds(2);
+  digitalWrite(trigPin, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(trigPin, LOW);
+  
+  long duration = pulseIn(echoPin, HIGH, 30000);  // Timeout 30ms
+  long distance = duration * 0.034 / 2;
+  return distance;
+}
+
+void updateLCD() {
+  lcd.clear();
+  
+  // Line 1: Bypass status
+  lcd.setCursor(0, 0);
+  lcd.print("Bypass: ");
+  lcd.print(bypassMode ? "ON " : "OFF");
+  
+  // Line 2: Barrier status
+  lcd.setCursor(0, 1);
+  lcd.print("Status: ");
+  lcd.print(barrierOpen ? "Mo  " : "Dong");
+}
+
+void loop() {
+  // Read button states
+  static bool lastBypassState = LOW;
+  static bool lastManualState = LOW;
+  static unsigned long lastBypassTime = 0;
+  static unsigned long lastManualTime = 0;
+  
+  bool bypassReading = digitalRead(bypassButton);
+  bool manualReading = digitalRead(manualButton);
+  
+  // Handle BYPASS button (trigger on HIGH when was LOW)
+  if (bypassReading == HIGH && lastBypassState == LOW) {
+    if (millis() - lastBypassTime > DEBOUNCE_DELAY) {
+      bypassMode = !bypassMode;
+      lastBypassTime = millis();
+    }
+  }
+  lastBypassState = bypassReading;
+  
+  // Handle MANUAL button - CHỈ hoạt động khi bypassMode = true
+  if (manualReading == HIGH && lastManualState == LOW) {
+    if (millis() - lastManualTime > DEBOUNCE_DELAY) {
+      if (bypassMode) {
+        // Chỉ cho phép điều khiển manual khi bypass đang BẬT
+        barrierOpen = !barrierOpen;
+        if (barrierOpen) {
+          barrierServo.write(90);
+          digitalWrite(redLed, LOW);
+          digitalWrite(greenLed, HIGH);
+          Serial.println("[MANUAL] Barrier opened manually");
+        } else {
+          barrierServo.write(0);
+          digitalWrite(redLed, HIGH);
+          digitalWrite(greenLed, LOW);
+          Serial.println("[MANUAL] Barrier closed manually");
+        }
+      } else {
+        // Thông báo khi bypass chưa được bật
+        Serial.println("[MANUAL] Button ignored - Bypass mode is OFF");
+        Serial.println("[INFO] Enable Bypass mode first to use Manual control");
+      }
+      lastManualTime = millis();
+    }
+  }
+  lastManualState = manualReading;
+  
+  // Display bypass mode change
+  if (bypassMode != lastBypassMode) {
+    Serial.print("[BYPASS MODE] ");
+    if (bypassMode) {
+      Serial.println("ON - Sensors disabled, Manual control enabled");
+    } else {
+      Serial.println("OFF - Sensors active, Manual control disabled");
+    }
+    updateLCD();
+    lastBypassMode = bypassMode;
+  }
+  
+  // Display barrier state change
+  if (barrierOpen != lastBarrierOpen) {
+    Serial.print("[BARRIER] ");
+    Serial.println(barrierOpen ? "OPEN (90°)" : "CLOSED (0°)");
+    updateLCD();
+    lastBarrierOpen = barrierOpen;
+  }
+  
+  // Process sensor only if bypass is OFF
+  if (!bypassMode) {
+    long distance = getDistance(trigPin, echoPin);
+    bool sensorDetected = (distance > 0 && distance < 15);
+    
+    // Display sensor state change
+    if (sensorDetected != lastSensorDetected) {
+      Serial.print("[SENSOR] ");
+      if (sensorDetected) {
+        Serial.print("Detected (");
+        Serial.print(distance);
+        Serial.println(" cm)");
+      } else {
+        Serial.println("Clear");
+      }
+      lastSensorDetected = sensorDetected;
+    }
+    
+    // Open barrier if sensor detects
+    if (sensorDetected && !barrierOpen) {
+      Serial.println("[ACTION] Opening barrier - Object detected");
+      barrierServo.write(90);
+      digitalWrite(redLed, LOW);
+      digitalWrite(greenLed, HIGH);
+      barrierOpen = true;
+      delay(500);
+    }
+    
+    // Close barrier if sensor is clear
+    if (!sensorDetected && barrierOpen) {
+      Serial.println("[ACTION] Closing barrier - Object passed");
+      delay(1000);
+      barrierServo.write(0);
+      digitalWrite(redLed, HIGH);
+      digitalWrite(greenLed, LOW);
+      barrierOpen = false;
+      delay(500);
+    }
+  } else {
+    // Reset sensor state when bypass is on
+    lastSensorDetected = false;
+  }
+  
+  delay(100);
+}
